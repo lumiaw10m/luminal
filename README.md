@@ -54,6 +54,8 @@ luminal vibrate 300
 
 So `make; luminal notify Done` tells you when a long build is over, even from another app.
 
+The phone's drives show up under `/mnt`, like `/mnt/c/Windows`, and ARM Windows console programs run straight from the shell, with pipes and exit codes working as usual.
+
 While Luminal is in the background it plays silence, which is how music apps stay awake, so your sessions keep running. It's silent, but it counts as audio, so pausing media from the volume panel can stop it.
 
 ## Known limits
@@ -61,7 +63,7 @@ While Luminal is in the background it plays silence, which is how music apps sta
 - **Staying alive in the background.** Windows still decides in the end. The silent audio has kept sessions going behind other apps, but if Windows closes Luminal, everything running in it stops too. Keep awake is the dependable option for anything long.
 - **Raw network access is limited to `ping`.** So `nmap` can do connect scans, but not SYN or UDP scans or OS detection.
 - **No IPv6 sockets.** Programs fall back to IPv4.
-- **Your home folder is readable by other apps on the phone.** Keep private keys somewhere else, like `/var/lib`, which stays inside the app's own storage.
+- **Your home folder is readable by other apps on the phone.** Keep private keys somewhere else, like `/var/lib`, which stays inside the app's own storage. If Windows doesn't let Luminal use `Documents\Luminal`, the home folder stays inside the app instead, and the first shell tells you so.
 - **Combining emoji** show as separate glyphs.
 
 ## Installing

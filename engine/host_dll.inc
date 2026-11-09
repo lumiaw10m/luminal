@@ -140,6 +140,7 @@ TX_API int __stdcall tx_init(const wchar_t *root, const wchar_t *musl) {
     low_reserve();
     if (musl_prepare()) return -1;
     if (shm_init()) return -2;
+    g->home_shared = g_home_shared = home_check();
     arena_init();
     if (!g_arena) return -3;
     OBJECT_ATTRIBUTES oa;
@@ -149,10 +150,19 @@ TX_API int __stdcall tx_init(const wchar_t *root, const wchar_t *musl) {
     NtCreateEvent(&g_ui_event, EVENT_ALL_ACCESS, &oa, 1, FALSE);
     RtlAddVectoredExceptionHandler(1, guest_veh);
     host_start(&oa);
-    fix_home_names_once();
+    if (g_home_shared) fix_home_names_once();
     g_prepared = 1;
     return 0;
 }
+
+TX_API int __stdcall tx_import_error(char *buf, int max) {
+    if (max <= 0) return 0;
+    strncpy(buf, g_import_err, max - 1);
+    buf[max - 1] = 0;
+    return (int)strlen(buf);
+}
+
+TX_API int __stdcall tx_home_shared(void) { return g_home_shared; }
 
 TX_API int __stdcall tx_import(const wchar_t *tar) {
     int r = import_tar(tar);

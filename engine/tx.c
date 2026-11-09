@@ -321,6 +321,7 @@ typedef struct {
     Sock socks[MAX_SOCK];
     u8 sock_rx[MAX_SOCK][SOCK_RX], sock_tx[MAX_SOCK][SOCK_TX];
     u32 host_events[MAX_PROC], host_ui, host_req, host_owner;
+    int home_shared;
     wchar_t host_root[300], host_musl[300];
     volatile int req_tty, req_done, req_has_cmd;
     char req_cmd[4096];
@@ -342,6 +343,8 @@ static void unlock_(void) { InterlockedExchange(&g->lock, 0); }
 
 static wchar_t g_root_dos[300] = L"U:\\tx";
 #define HOME_DIR L"U:\\Users\\Public\\Documents\\Luminal"
+static int g_home_shared = 1;
+static char g_import_err[400];
 static wchar_t g_musl_dos[300];
 static HANDLE g_ui_event;
 static int g_trace;
@@ -366,28 +369,30 @@ static void trace(const char *fmt, ...) {
 typedef struct { ULONG_PTR attr; SIZE_T size; ULONG_PTR value; SIZE_T *ret; } PsAttr;
 NTF(RtlCreateProcessParametersEx)(PVOID *, UNICODE_STRING *, UNICODE_STRING *, UNICODE_STRING *, UNICODE_STRING *, PVOID, UNICODE_STRING *, UNICODE_STRING *, UNICODE_STRING *, UNICODE_STRING *, ULONG);
 
-static NTSTATUS nt_spawn_clear(const wchar_t *image, const wchar_t *cmdline, HANDLE out, HANDLE *hp) {
+static void ustr(UNICODE_STRING *u, const wchar_t *s) {
+    u->Buffer = (PWSTR)s;
+    u->Length = u->MaximumLength = (USHORT)(wcslen(s) * 2);
+}
+
+static NTSTATUS nt_spawn(const wchar_t *image, const wchar_t *cmdline, const wchar_t *dir, HANDLE *std, int clear, HANDLE *hp, HANDLE *ht) {
     static wchar_t nt[600];
     static struct { PVOID addr; SIZE_T size; } reserve = { (PVOID)0x10000, 0x10000000 - 0x10000 };
-    UNICODE_STRING img, ntimg, cl;
+    UNICODE_STRING img, ntimg, cl, cd;
     swprintf(nt, 600, L"\\??\\%s", image);
-    img.Buffer = (PWSTR)image;
-    img.Length = img.MaximumLength = (USHORT)(wcslen(image) * 2);
-    ntimg.Buffer = nt;
-    ntimg.Length = ntimg.MaximumLength = (USHORT)(wcslen(nt) * 2);
-    cl.Buffer = (PWSTR)cmdline;
-    cl.Length = cl.MaximumLength = (USHORT)(wcslen(cmdline) * 2);
+    ustr(&img, image);
+    ustr(&ntimg, nt);
+    ustr(&cl, cmdline);
+    if (dir) ustr(&cd, dir);
     u8 *pp = NULL;
-    NTSTATUS st = RtlCreateProcessParametersEx((PVOID *)&pp, &img, NULL, NULL, &cl, NULL, NULL, NULL, NULL, NULL, 1);
+    NTSTATUS st = RtlCreateProcessParametersEx((PVOID *)&pp, &img, NULL, dir ? &cd : NULL, &cl, NULL, NULL, NULL, NULL, NULL, 1);
     if (!NT_OK(st)) return st;
-    if (out) {
-        *(HANDLE *)(pp + 0x1C) = out;
-        *(HANDLE *)(pp + 0x20) = out;
+    if (std) {
+        for (int i = 0; i < 3; i++) *(HANDLE *)(pp + 0x18 + i * 4) = std[i];
         *(ULONG *)(pp + 0x68) |= STARTF_USESTDHANDLES;
     }
     struct { SIZE_T total; PsAttr a[2]; } al;
     memset(&al, 0, sizeof(al));
-    al.total = sizeof(al);
+    al.total = sizeof(SIZE_T) + sizeof(PsAttr) * (clear ? 2 : 1);
     al.a[0].attr = 0x20005;
     al.a[0].size = ntimg.Length;
     al.a[0].value = (ULONG_PTR)ntimg.Buffer;
@@ -397,10 +402,18 @@ static NTSTATUS nt_spawn_clear(const wchar_t *image, const wchar_t *cmdline, HAN
     __declspec(align(8)) char create_info[72];
     memset(create_info, 0, sizeof(create_info));
     *(ULONG *)create_info = sizeof(create_info);
-    HANDLE ht = NULL;
-    st = NtCreateUserProcess(hp, &ht, MAXIMUM_ALLOWED, MAXIMUM_ALLOWED, NULL, NULL, 0x4, 0, pp, create_info, &al);
-    if (NT_OK(st)) NtClose(ht);
+    HANDLE th = NULL;
+    st = NtCreateUserProcess(hp, &th, MAXIMUM_ALLOWED, MAXIMUM_ALLOWED, NULL, NULL, 0x4, ht ? 1 : 0, pp, create_info, &al);
+    if (NT_OK(st)) {
+        if (ht) *ht = th;
+        else NtClose(th);
+    }
     return st;
+}
+
+static NTSTATUS nt_spawn_clear(const wchar_t *image, const wchar_t *cmdline, HANDLE out, HANDLE *hp) {
+    HANDLE std[3] = { NULL, out, out };
+    return nt_spawn(image, cmdline, NULL, out ? std : NULL, 1, hp, NULL);
 }
 
 static NTSTATUS nt_fork(HANDLE *hp, HANDLE *ht) {
@@ -730,10 +743,17 @@ static int unesc_name(const wchar_t *w, int wlen, char *out) {
 static int nt_path(const char *abs, wchar_t *w) {
     wchar_t *start = w;
     const char *p = abs;
-    int home = !strncmp(abs, "/root", 5) && (!abs[5] || abs[5] == '/');
+    int home = g_home_shared && !strncmp(abs, "/root", 5) && (!abs[5] || abs[5] == '/');
+    int drive = !strncmp(abs, "/mnt/", 5) && abs[5] >= 'a' && abs[5] <= 'z' && (!abs[6] || abs[6] == '/');
     if (home) {
         w += swprintf(w, 340, L"\\??\\%s", HOME_DIR);
         p = abs + 5;
+    } else if (drive) {
+        w += swprintf(w, 340, L"\\??\\%c:", abs[5] - 32);
+        p = abs + 6;
+        while (*p == '/') p++;
+        if (!*p) *w++ = L'\\';
+        home = 1;
     } else {
         w += swprintf(w, 340, L"\\??\\%s\\root", g_root_dos);
     }
@@ -2666,6 +2686,101 @@ static int copy_strings(char **dst, char *const *src, char **cur, char *end, int
 static void reset_for_exec(void);
 static void __cdecl exec_finish(void);
 
+static wchar_t *win_arg(wchar_t *o, wchar_t *end, const char *a, int utf) {
+    static wchar_t w[4096];
+    int n = MultiByteToWideChar(utf ? CP_UTF8 : CP_ACP, 0, a, -1, w, 4096);
+    if (n <= 0) w[0] = 0;
+    int plain = w[0] != 0;
+    for (wchar_t *c = w; *c; c++)
+        if (*c == ' ' || *c == '\t' || *c == '"') plain = 0;
+    if (o + wcslen(w) * 2 + 4 >= end) return o;
+    if (plain) {
+        wcscpy(o, w);
+        return o + wcslen(w);
+    }
+    *o++ = '"';
+    for (wchar_t *c = w;; c++) {
+        int bs = 0;
+        while (*c == '\\') { bs++; c++; }
+        if (!*c) { while (bs--) { *o++ = '\\'; *o++ = '\\'; } break; }
+        if (*c == '"') { while (bs--) { *o++ = '\\'; *o++ = '\\'; } *o++ = '\\'; }
+        else while (bs--) *o++ = '\\';
+        *o++ = *c;
+    }
+    *o++ = '"';
+    return o;
+}
+
+static void fatal_exec(const char *why);
+
+static void run_windows(const char *abs, int argc) {
+    static wchar_t img[700], dir[700], cmd[16384];
+    static u8 buf[8192];
+    strcpy(g_exec_path, abs);
+    if (nt_path(abs, img) < 0 || nt_path(g_cwd[1] ? g_cwd : "/", dir) < 0) fatal_exec("bad path");
+    wchar_t *o = cmd, *end = cmd + 16000;
+    o = win_arg(o, end, abs, 1);
+    for (int i = 1; i < argc; i++) {
+        *o++ = ' ';
+        o = win_arg(o, end, g_exec_argv[i], 1);
+    }
+    *o = 0;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE in_r, in_w, out_r, out_w, err_r, err_w;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0)) fatal_exec("no pipes");
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    PROCESS_INFORMATION pi;
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+    memset(&li, 0, sizeof(li));
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job) SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    HANDLE std[3] = { in_r, out_w, err_w };
+    NTSTATUS cst = nt_spawn(img + 4, cmd, dir + 4, std, 0, &pi.hProcess, &pi.hThread);
+    if (!NT_OK(cst)) {
+        char why[64];
+        _snprintf(why, sizeof(why), "Windows refused to start it (%08lx)", cst);
+        fatal_exec(why);
+    }
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    NtResumeThread(pi.hThread, NULL);
+    NtClose(pi.hThread);
+    NtClose(in_r);
+    NtClose(out_w);
+    NtClose(err_w);
+    int stdin_open = 1, done = 0;
+    while (!done) {
+        done = WaitForSingleObject(pi.hProcess, 15) == WAIT_OBJECT_0;
+        for (int k = 0; k < 2; k++) {
+            HANDLE r = k ? err_r : out_r;
+            DWORD avail = 0, n = 0;
+            while (PeekNamedPipe(r, NULL, 0, NULL, &avail, NULL) && avail && ReadFile(r, buf, avail < sizeof(buf) ? avail : sizeof(buf), &n, NULL) && n) sys_write(k ? 2 : 1, buf, n);
+        }
+        u64 fatal = SIGBIT(SIGINT_) | SIGBIT(SIGQUIT_) | SIGBIT(SIGKILL_) | SIGBIT(1) | SIGBIT(15);
+        u64 sigs = (me->pending | CUR->pending) & ~CUR->blocked & fatal;
+        if (sigs && !done) {
+            TerminateProcess(pi.hProcess, 130);
+            int sig = 1;
+            while (!(sigs & SIGBIT(sig))) sig++;
+            do_exit(sig);
+        }
+        if (stdin_open && !done) {
+            kpollfd p = { 0, POLLIN_, 0 };
+            if (do_poll(&p, 1, 0) > 0) {
+                int n = sys_read(0, buf, sizeof(buf));
+                DWORD w;
+                if (n > 0) WriteFile(in_w, buf, n, &w, NULL);
+                else if (n == 0) { NtClose(in_w); stdin_open = 0; }
+            }
+        }
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    do_exit((int)(code & 0xFF) << 8);
+}
+
 static int sys_execve(const char *path, char *const *argv, char *const *envp) {
     static char abs[PATH_MAX_], interp_buf[PATH_MAX_];
     char *cur = g_exec_buf, *end = g_exec_buf + EXEC_BUF;
@@ -2693,6 +2808,10 @@ static int sys_execve(const char *path, char *const *argv, char *const *envp) {
         zero.QuadPart = 0;
         st = NtReadFile(h, NULL, NULL, NULL, &io, hdr, sizeof(hdr) - 1, &zero, NULL);
         if (!NT_OK(st)) { NtClose(h); return -EACCES; }
+        if (hdr[0] == 'M' && hdr[1] == 'Z') {
+            NtClose(h);
+            run_windows(abs, ac);
+        }
         if (hdr[0] == '#' && hdr[1] == '!') {
             NtClose(h);
             char *p = (char *)hdr + 2;
@@ -4523,6 +4642,23 @@ static int shm_init(void) {
     return 0;
 }
 
+static int home_check(void) {
+    static wchar_t w[400];
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    HANDLE h;
+    int n = swprintf(w, 400, L"\\??\\%s", HOME_DIR);
+    init_oa(&oa, &us, w, n * 2, 0);
+    if (!NT_OK(NtCreateFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, SHARE_ALL, FILE_OPEN_IF_, FO_DIR | FO_SYNC, NULL, 0))) return 0;
+    NtClose(h);
+    n = swprintf(w, 400, L"\\??\\%s\\.luminal-write-test", HOME_DIR);
+    init_oa(&oa, &us, w, n * 2, 0);
+    if (!NT_OK(NtCreateFile(&h, GENERIC_WRITE | DELETE | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, SHARE_ALL, FILE_OVERWRITE_IF_, FO_NONDIR | FO_SYNC | 0x1000, NULL, 0))) return 0;
+    NtClose(h);
+    return 1;
+}
+
 static int shm_attach(HANDLE sec) {
     PVOID base = NULL;
     SIZE_T view = 0;
@@ -4533,6 +4669,7 @@ static int shm_attach(HANDLE sec) {
     g_ui_event = (HANDLE)(ULONG_PTR)g->host_ui;
     wcsncpy(g_root_dos, g->host_root, 299);
     wcsncpy(g_musl_dos, g->host_musl, 299);
+    g_home_shared = g->home_shared;
     return 0;
 }
 
@@ -4554,7 +4691,8 @@ static void start_init(char **argv, int tty) {
         ((NT_TIB *)NtCurrentTeb())->FiberData = t;
     }
     static char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "USER=root", "LOGNAME=root", "NMAP_UNPRIVILEGED=1",
-                           "SHELL=/bin/sh", "TERM=xterm-256color", "LANG=C.UTF-8", "TMPDIR=/tmp", NULL};
+                           "SHELL=/bin/sh", "TERM=xterm-256color", "LANG=C.UTF-8", "TMPDIR=/tmp", NULL, NULL};
+    if (!g_home_shared) envp[9] = "LUMINAL_PRIVATE_HOME=1";
     lock_();
     for (int i = 0; i < 3; i++) {
         g_fd[i].type = F_TTY;
@@ -4849,7 +4987,11 @@ static u32 octal(const char *s, int n) {
 
 static int import_tar(const wchar_t *path) {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) { printf("tx: can't open tar: %lu\n", GetLastError()); return 1; }
+    if (f == INVALID_HANDLE_VALUE) {
+        _snprintf(g_import_err, sizeof(g_import_err) - 1, "can't open root.tar: Windows error %lu", GetLastError());
+        printf("tx: %s\n", g_import_err);
+        return 1;
+    }
     static wchar_t w[400];
     CreateDirectoryW(g_root_dos, NULL);
     swprintf(w, 400, L"%s\\root", g_root_dos);
@@ -4909,7 +5051,11 @@ static int import_tar(const wchar_t *path) {
             }
             files++;
         }
-        if (r) { printf("tx: %s: error %d\n", abs, r); errs++; }
+        if (r) {
+            printf("tx: %s: error %d\n", abs, r);
+            if (!errs) _snprintf(g_import_err, sizeof(g_import_err) - 1, "%s: error %d", abs, r);
+            errs++;
+        }
         if (blocks) SetFilePointer(f, blocks * 512, NULL, FILE_CURRENT);
     }
     CloseHandle(f);
@@ -5009,6 +5155,7 @@ int main(int argc, char **argv) {
         static wchar_t tp[300];
         if (a + 1 >= argc) return 2;
         MultiByteToWideChar(CP_ACP, 0, argv[a + 1], -1, tp, 300);
+        g_home_shared = home_check();
         return import_tar(tp);
     }
     if (g_trace) {
@@ -5022,6 +5169,7 @@ int main(int argc, char **argv) {
     }
     low_reserve();
     if (musl_prepare() || shm_init()) return 1;
+    g->home_shared = g_home_shared = home_check();
     make_sys_dirs();
     arena_init();
     if (!g_arena) { printf("tx: no address space\n"); return 1; }

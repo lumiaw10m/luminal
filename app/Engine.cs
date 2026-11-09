@@ -11,6 +11,7 @@ namespace Luminal
     {
         [DllImport("TxEngine.dll", CharSet = CharSet.Unicode)] static extern int tx_init(string root, string musl);
         [DllImport("TxEngine.dll", CharSet = CharSet.Unicode)] static extern int tx_import(string tar);
+        [DllImport("TxEngine.dll")] static extern int tx_import_error(byte[] buf, int max);
         [DllImport("TxEngine.dll")] public static extern void tx_trace(int on);
         [DllImport("TxEngine.dll")] public static extern int tx_session_open(byte[] cmd, int rows, int cols);
         [DllImport("TxEngine.dll")] public static extern void tx_wait(int timeoutMs);
@@ -31,7 +32,13 @@ namespace Luminal
             if (!File.Exists(marker))
             {
                 r = tx_import(Path.Combine(pkg, "root.tar"));
-                if (r != 0) return "Couldn't unpack Alpine (" + r + ").";
+                if (r != 0)
+                {
+                    var buf = new byte[400];
+                    int n = tx_import_error(buf, buf.Length);
+                    string why = n > 0 ? System.Text.Encoding.UTF8.GetString(buf, 0, n) : "error " + r;
+                    return "Couldn't unpack Alpine.\r\n" + why + "\r\nPlease report this at github.com/lumiaw10m/luminal/issues, along with your phone and Windows build.";
+                }
                 File.WriteAllText(marker, "3.24.3");
             }
             return null;

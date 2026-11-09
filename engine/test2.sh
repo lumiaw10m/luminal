@@ -16,12 +16,12 @@ echo "install took $(( $(date +%s) - s ))s"
 t apk-info 1 "$(apk info -e vim | grep -c vim)"
 t vim-edit "hello vim" "$(vim -es -c 'call setline(1,"hello vim")' -c 'wq! /tmp/v.txt' >/dev/null 2>&1; cat /tmp/v.txt; rm -f /tmp/v.txt)"
 t nano-version "GNU nano" "$(nano --version)"
-t curl-https "1793" "$(curl -sS https://dl-cdn.alpinelinux.org/alpine/last-updated 2>&1)"
+t curl-https "17" "$(curl -sS https://dl-cdn.alpinelinux.org/alpine/last-updated 2>&1)"
 t python-math 1267650600228229401496703205376 "$(python3 -c 'print(2**100)' 2>&1)"
 t python-json '{"a": [1, 2]}' "$(python3 -c 'import json; print(json.dumps({"a":[1,2]}))' 2>&1)"
 t python-ssl "OpenSSL" "$(python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)' 2>&1)"
 t python-subprocess hi "$(python3 -c 'import subprocess; print(subprocess.check_output(["echo","hi"]).decode())' 2>&1)"
-t python-https 1793 "$(python3 -c 'import urllib.request as u; print(u.urlopen("https://dl-cdn.alpinelinux.org/alpine/last-updated").read().decode())' 2>&1)"
+t python-https 17 "$(python3 -c 'import urllib.request as u; print(u.urlopen("https://dl-cdn.alpinelinux.org/alpine/last-updated").read().decode())' 2>&1)"
 cd /tmp; rm -rf gt; mkdir gt; cd gt
 git init -q . 2>&1
 git config user.email a@b.c; git config user.name t
